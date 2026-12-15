@@ -27,6 +27,7 @@ Map data (c) OpenStreetMap contributors, ODbL.
 import argparse
 import email.utils
 import gzip
+import http.client
 import json
 import os
 import re
@@ -43,6 +44,8 @@ OUT = os.path.join(ROOT, 'data', 'poi-tw.tsv.gz')
 URL = 'https://download.geofabrik.de/asia/taiwan-latest.osm.pbf'
 FORMAT = 1
 CATS = ('metro', 'bus', 'grocery', 'gym', 'park', 'bar', 'cafe', 'health')
+RETRY_WAITS = (30, 120, 300, 600)  # seconds before each new attempt: the download server is sometimes overloaded
+TIMEOUT = 120
 MAX_DROP = 0.3  # a category losing more than this between two builds means something broke upstream
 
 # '' is the local name, then one per language.
@@ -162,32 +165,47 @@ class Collector(osmium.SimpleHandler):
         return (la1 + la2) / 2, (lo1 + lo2) / 2
 
 
-def download(path):
-    """Fetch the extract when Geofabrik has a newer one than the copy in the cache."""
-    os.makedirs(os.path.dirname(path), exist_ok=True)
+def fetch(path):
+    """One attempt at the extract: nothing is replaced until the whole file is here."""
     req = urllib.request.Request(URL, headers={'User-Agent': 'taiwan-poi-build/1.0'})
     if os.path.exists(path):
         req.add_header('If-Modified-Since', email.utils.formatdate(os.path.getmtime(path), usegmt=True))
+    tmp = path + '.part'
     try:
-        with urllib.request.urlopen(req, timeout=60) as r:
+        with urllib.request.urlopen(req, timeout=TIMEOUT) as r:
             size = int(r.headers.get('Content-Length') or 0)
-            print(f'Downloading {URL} ({size / 1e6:.0f} MB)...')
-            tmp = path + '.part'
+            print(f'Downloading {r.url} ({size / 1e6:.0f} MB)...', flush=True)
             with open(tmp, 'wb') as f:
-                while True:
-                    chunk = r.read(1 << 20)
-                    if not chunk:
-                        break
+                while chunk := r.read(1 << 20):
                     f.write(chunk)
-            got = os.path.getsize(tmp)
-            if size and got != size:
-                os.remove(tmp)
-                sys.exit(f'Download cut short ({got / 1e6:.0f} of {size / 1e6:.0f} MB): the old extract is kept.')
-            os.replace(tmp, path)
-    except urllib.error.HTTPError as e:
-        if e.code != 304:
-            raise
-        print('The cached extract is the latest one.')
+        got = os.path.getsize(tmp)
+        if size and got != size:
+            raise ConnectionError(f'download cut short ({got / 1e6:.0f} of {size / 1e6:.0f} MB)')
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            os.remove(tmp)
+
+
+def download(path):
+    """Fetch the extract when Geofabrik has a newer one than the copy in the cache, with a few patient retries."""
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    for wait in RETRY_WAITS + (None,):
+        try:
+            return fetch(path)
+        except urllib.error.HTTPError as e:
+            if e.code == 304:
+                print('The cached extract is the latest one.')
+                return None
+            if e.code < 500:
+                raise  # refused or gone: asking again won't help
+            error = e
+        except (OSError, http.client.HTTPException) as e:  # timeouts, dropped connections, cut-off downloads
+            error = e
+        if wait is None:
+            sys.exit(f'Download failed {len(RETRY_WAITS) + 1} times, the old list is kept. Last error: {error}')
+        print(f'Download failed ({error}): trying again in {wait} s.', flush=True)
+        time.sleep(wait)
 
 
 def data_date(path):
