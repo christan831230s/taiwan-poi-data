@@ -28,7 +28,7 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: '3.12'
-      - run: python -m pip install osmium==4.4.0
+      - run: python -m pip install osmium==4.4.0 zstandard==0.26.0
       - name: Build
         env:
           FORCE: ${{ inputs.force }}

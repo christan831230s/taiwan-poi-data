@@ -7,7 +7,8 @@ clinics in Taiwan, extracted from [OpenStreetMap](https://www.openstreetmap.org/
 
 - **Data**: [`data/poi-tw.tsv.gz`](data/poi-tw.tsv.gz). The format is described at the top of [`build_poi.py`](build_poi.py).
 - **Updates**: the [workflow](.github/workflows/update.yml) checks every Monday. To update at once: *Actions → Update place list → Run workflow*, with *force* ticked.
-- **Source**: the Taiwan extract by [Geofabrik](https://download.geofabrik.de/asia/taiwan.html).
+- **Source**: the Taiwan extract by [Geofabrik](https://download.geofabrik.de/asia/taiwan.html), or the one by
+  [kcwu's OpenStreetMap site](https://osm.kcwu.csie.org/) when Geofabrik can't be reached. Thanks to both.
 
 ## Licence
 

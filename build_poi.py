@@ -1,12 +1,15 @@
 """
 Build a compact list of everyday places in Taiwan from an OpenStreetMap extract.
 
-    python build_poi.py --download                 # fetch the latest Taiwan extract from Geofabrik, then build
+    python build_poi.py --download                 # fetch the latest Taiwan extract, then build
     python build_poi.py --download --if-older 25   # only when the list is 25 days old or more (the weekly workflow)
     python build_poi.py                            # build from cache/taiwan-latest.osm.pbf
     python build_poi.py --force                    # build even when nothing changed, and skip the category check
 
-Needs pyosmium:  python -m pip install osmium
+Needs:  python -m pip install osmium zstandard
+
+The extract comes from Geofabrik. When Geofabrik can't be reached (it is sometimes overloaded), the daily extract of
+kcwu's OpenStreetMap site is used instead: https://osm.kcwu.csie.org/download/tw-extract/README.txt
 
 Writes data/poi-tw.tsv.gz. Categories and their tags:
   metro    railway=station (node, way or relation), with its kind: metro | rail (TRA) | hsr
@@ -42,9 +45,10 @@ ROOT = os.path.dirname(os.path.abspath(__file__))
 PBF = os.path.join(ROOT, 'cache', 'taiwan-latest.osm.pbf')
 OUT = os.path.join(ROOT, 'data', 'poi-tw.tsv.gz')
 URL = 'https://download.geofabrik.de/asia/taiwan-latest.osm.pbf'
+BACKUP_URL = 'https://osm.kcwu.csie.org/download/tw-extract/recent/taiwan-latest.o5m.zst'
 FORMAT = 1
 CATS = ('metro', 'bus', 'grocery', 'gym', 'park', 'bar', 'cafe', 'health')
-RETRY_WAITS = (30, 120, 300, 600)  # seconds before each new attempt: the download server is sometimes overloaded
+RETRY_WAITS = (60, 300)  # seconds before each new attempt at the same server
 TIMEOUT = 120
 MAX_DROP = 0.3  # a category losing more than this between two builds means something broke upstream
 
@@ -165,9 +169,9 @@ class Collector(osmium.SimpleHandler):
         return (la1 + la2) / 2, (lo1 + lo2) / 2
 
 
-def fetch(path):
-    """One attempt at the extract: nothing is replaced until the whole file is here."""
-    req = urllib.request.Request(URL, headers={'User-Agent': 'taiwan-poi-build/1.0'})
+def fetch(url, path):
+    """One attempt at a file: nothing is replaced until the whole file is here."""
+    req = urllib.request.Request(url, headers={'User-Agent': 'taiwan-poi-build/1.0'})
     if os.path.exists(path):
         req.add_header('If-Modified-Since', email.utils.formatdate(os.path.getmtime(path), usegmt=True))
     tmp = path + '.part'
@@ -187,32 +191,48 @@ def fetch(path):
             os.remove(tmp)
 
 
-def download(path):
-    """Fetch the extract when Geofabrik has a newer one than the copy in the cache, with a few patient retries."""
-    os.makedirs(os.path.dirname(path), exist_ok=True)
+def fetch_patiently(url, path):
+    """Whether the file is here and current, after a few attempts."""
     for wait in RETRY_WAITS + (None,):
         try:
-            return fetch(path)
+            fetch(url, path)
+            return True
         except urllib.error.HTTPError as e:
             if e.code == 304:
                 print('The cached extract is the latest one.')
-                return None
-            if e.code < 500:
-                raise  # refused or gone: asking again won't help
+                return True
             error = e
+            if e.code < 500:
+                wait = None  # refused or gone: asking again won't help
         except (OSError, http.client.HTTPException) as e:  # timeouts, dropped connections, cut-off downloads
             error = e
-        if wait is None:
-            sys.exit(f'Download failed {len(RETRY_WAITS) + 1} times, the old list is kept. Last error: {error}')
-        print(f'Download failed ({error}): trying again in {wait} s.', flush=True)
+        print(f'{url}: {error}.' + (f' Trying again in {wait} s.' if wait else ' Giving up on this server.'), flush=True)
+        if not wait:
+            return False
         time.sleep(wait)
 
 
+def download(path):
+    """Fetch the latest extract, from Geofabrik or else the backup; returns the file to build from."""
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    if fetch_patiently(URL, path):
+        return path
+    packed = os.path.join(os.path.dirname(path), 'taiwan-latest.o5m.zst')
+    if not fetch_patiently(BACKUP_URL, packed):
+        sys.exit('No extract could be downloaded, the old list is kept.')
+    import zstandard
+    unpacked = packed[:-len('.zst')]
+    with open(packed, 'rb') as src, open(unpacked, 'wb') as dst:
+        zstandard.ZstdDecompressor().copy_stream(src, dst)
+    return unpacked
+
+
 def data_date(path):
-    """The extract's date from its header (osmosis_replication_timestamp), else the file's date."""
+    """The extract's date from its header, else the file's date."""
     try:
         reader = osmium.io.Reader(path, osmium.osm.osm_entity_bits.NOTHING)
-        stamp = reader.header().get('osmosis_replication_timestamp', '')
+        head = reader.header()
+        stamp = head.get('osmosis_replication_timestamp', '') or head.get('timestamp', '')
         reader.close()
         if stamp:
             return stamp[:10]
@@ -247,7 +267,7 @@ def output_counts(path):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__.strip().splitlines()[0])
-    ap.add_argument('--download', action='store_true', help='fetch the latest Taiwan extract from Geofabrik first')
+    ap.add_argument('--download', action='store_true', help='fetch the latest Taiwan extract first')
     ap.add_argument('--pbf', default=PBF, help='OpenStreetMap extract (.osm.pbf)')
     ap.add_argument('--out', default=OUT, help='output file (.tsv.gz)')
     ap.add_argument('--force', action='store_true', help='build even when the output is already from this extract')
@@ -263,7 +283,7 @@ def main():
             return
 
     if args.download:
-        download(args.pbf)
+        args.pbf = download(args.pbf)
     if not os.path.exists(args.pbf):
         sys.exit(f'No extract at {args.pbf}: run with --download, or pass --pbf.')
     date = data_date(args.pbf)
